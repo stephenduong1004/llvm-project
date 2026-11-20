@@ -40,6 +40,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/MachineSizeOpts.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
@@ -103,6 +104,12 @@ static cl::opt<unsigned>
 TailMergeSize("tail-merge-size",
               cl::desc("Min number of instructions to consider tail merging"),
               cl::init(3), cl::Hidden);
+// Replacing a tail with a branch saves code if the tail is longer than that.
+static cl::opt<unsigned> TailMergeNoReturnSize(
+    "tail-merge-noreturn-size",
+    cl::desc("Min number of instructions, including the call, to tail-merge "
+             "blocks ending in a noreturn call (0 disables)"),
+    cl::init(2), cl::Hidden);
 
 namespace {
 
@@ -188,6 +195,9 @@ bool BranchFolderLegacy::runOnMachineFunction(MachineFunction &MF) {
   return Folder.OptimizeFunction(MF, MF.getSubtarget().getInstrInfo(),
                                  MF.getSubtarget().getRegisterInfo());
 }
+unsigned BranchFolder::getNoReturnTailMergeSize() {
+  return TailMergeNoReturnSize;
+}
 
 BranchFolder::BranchFolder(bool DefaultEnableTailMerge, bool CommonHoist,
                            MBFIWrapper &FreqInfo,
@@ -253,6 +263,10 @@ bool BranchFolder::OptimizeFunction(MachineFunction &MF,
                               ? TailMergeSize
                               : TII->getTailMergeSize(MF);
   }
+  NoReturnTailMergeSize = TailMergeNoReturnSize;
+  StackPtr = MF.getSubtarget()
+                 .getTargetLowering()
+                 ->getStackPointerRegisterToSaveRestore();
 
   UpdateLiveIns = MRI.tracksLiveness() && TRI->trackLivenessAfterRegAlloc(MF);
   if (!UpdateLiveIns)
@@ -590,11 +604,25 @@ static bool blockEndsInUnreachable(const MachineBasicBlock *MBB) {
   return !(MBB->back().isReturn() || MBB->back().isIndirectBranch());
 }
 
+/// Returns true if an instruction in Block other than a call may adjust the
+/// stack pointer, e.g. by pushing a call argument. The stack depth at the start
+/// of a common tail of two such blocks may differ, in which case the merged
+/// tail would have wrong unwind information for one of them.
+bool BranchFolder::MergePotentialsElt::mayAdjustStackPointer(
+    Register SP, const TargetRegisterInfo *TRI) const {
+  if (AdjustsSP < 0) {
+    AdjustsSP = !SP || any_of(*Block, [&](const MachineInstr &MI) {
+      return !MI.isCall() && MI.modifiesRegister(SP, TRI);
+    });
+  }
+  return AdjustsSP != 0;
+}
+
 /// ProfitableToMerge - Check if two machine basic blocks have a common tail
 /// and decide if it would be profitable to merge those tails.  Return the
 /// length of the common tail and iterators to the first common instruction
 /// in each block.
-/// MBB1, MBB2      The blocks to check
+/// MPI1, MPI2      The blocks to check
 /// MinCommonTailLength  Minimum size of tail block to be merged.
 /// CommonTailLen   Out parameter to record the size of the shared tail between
 ///                 MBB1 and MBB2
@@ -603,19 +631,13 @@ static bool blockEndsInUnreachable(const MachineBasicBlock *MBB) {
 /// SuccBB          A common successor of MBB1, MBB2 which are in a canonical form
 ///                 relative to SuccBB
 /// PredBB          The layout predecessor of SuccBB, if any.
-/// EHScopeMembership  map from block to EH scope #.
-/// AfterPlacement  True if we are merging blocks after layout. Stricter
-///                 thresholds apply to prevent undoing tail-duplication.
-static bool
-ProfitableToMerge(MachineBasicBlock *MBB1, MachineBasicBlock *MBB2,
-                  unsigned MinCommonTailLength, unsigned &CommonTailLen,
-                  MachineBasicBlock::iterator &I1,
-                  MachineBasicBlock::iterator &I2, MachineBasicBlock *SuccBB,
-                  MachineBasicBlock *PredBB,
-                  DenseMap<const MachineBasicBlock *, int> &EHScopeMembership,
-                  bool AfterPlacement,
-                  MBFIWrapper &MBBFreqInfo,
-                  ProfileSummaryInfo *PSI) {
+bool BranchFolder::ProfitableToMerge(
+    const MergePotentialsElt &MPI1, const MergePotentialsElt &MPI2,
+    unsigned MinCommonTailLength, unsigned &CommonTailLen,
+    MachineBasicBlock::iterator &I1, MachineBasicBlock::iterator &I2,
+    MachineBasicBlock *SuccBB, MachineBasicBlock *PredBB) {
+  MachineBasicBlock *MBB1 = MPI1.getBlock();
+  MachineBasicBlock *MBB2 = MPI2.getBlock();
   // It is never profitable to tail-merge blocks from two different EH scopes.
   if (!EHScopeMembership.empty()) {
     auto EHScope1 = EHScopeMembership.find(MBB1);
@@ -650,7 +672,7 @@ ProfitableToMerge(MachineBasicBlock *MBB1, MachineBasicBlock *MBB2,
   // trading a conditional branch for an unconditional one.
   // TODO: Re-visit successor size for non-layout tail merging.
   if ((MBB1 == PredBB || MBB2 == PredBB) &&
-      (!AfterPlacement || MBB1->succ_size() == 1)) {
+      (!AfterBlockPlacement || MBB1->succ_size() == 1)) {
     MachineBasicBlock::iterator I;
     unsigned NumTerms = CountTerminators(MBB1 == PredBB ? MBB2 : MBB1, I);
     if (CommonTailLen > NumTerms)
@@ -679,7 +701,7 @@ ProfitableToMerge(MachineBasicBlock *MBB1, MachineBasicBlock *MBB2,
   // both have a fallthrough predecessor and successor.
   // We can only do this after block placement because it depends on whether
   // there are fallthroughs, and we don't know until after layout.
-  if (AfterPlacement && FullBlockTail1 && FullBlockTail2) {
+  if (AfterBlockPlacement && FullBlockTail1 && FullBlockTail2) {
     auto BothFallThrough = [](MachineBasicBlock *MBB) {
       if (!MBB->succ_empty() && !MBB->canFallThrough())
         return false;
@@ -698,13 +720,26 @@ ProfitableToMerge(MachineBasicBlock *MBB1, MachineBasicBlock *MBB2,
   // for that when merging during layout.
   unsigned EffectiveTailLen = CommonTailLen;
   if (SuccBB && MBB1 != PredBB && MBB2 != PredBB &&
-      (MBB1->succ_size() == 1 || !AfterPlacement) &&
+      (MBB1->succ_size() == 1 || !AfterBlockPlacement) &&
       !MBB1->back().isBarrier() &&
       !MBB2->back().isBarrier())
     ++EffectiveTailLen;
 
   // Check if the common tail is long enough to be worthwhile.
   if (EffectiveTailLen >= MinCommonTailLength)
+    return true;
+
+  // Merge the common tail of blocks ending in a noreturn call if it includes
+  // the call and has at least NoReturnTailMergeSize instructions. All but one
+  // of the blocks branch to the merged tail instead, which saves code if the
+  // tail is longer than a branch.
+  if (!SuccBB && NoReturnTailMergeSize &&
+      CommonTailLen >= NoReturnTailMergeSize && blockEndsInUnreachable(MBB1) &&
+      blockEndsInUnreachable(MBB2) &&
+      any_of(make_range(I1, MBB1->end()),
+             [](const MachineInstr &MI) { return MI.isCall(); }) &&
+      !MPI1.mayAdjustStackPointer(StackPtr, TRI) &&
+      !MPI2.mayAdjustStackPointer(StackPtr, TRI))
     return true;
 
   // If we are optimizing for code size, 2 instructions in common is enough if
@@ -730,12 +765,8 @@ unsigned BranchFolder::ComputeSameTails(unsigned CurHash,
        CurMPIter != B && CurMPIter->getHash() == CurHash; --CurMPIter) {
     for (MPIterator I = std::prev(CurMPIter); I->getHash() == CurHash; --I) {
       unsigned CommonTailLen;
-      if (ProfitableToMerge(CurMPIter->getBlock(), I->getBlock(),
-                            MinCommonTailLength,
-                            CommonTailLen, TrialBBI1, TrialBBI2,
-                            SuccBB, PredBB,
-                            EHScopeMembership,
-                            AfterBlockPlacement, MBBFreqInfo, PSI)) {
+      if (ProfitableToMerge(*CurMPIter, *I, MinCommonTailLength, CommonTailLen,
+                            TrialBBI1, TrialBBI2, SuccBB, PredBB)) {
         if (CommonTailLen > maxCommonTailLength) {
           SameTails.clear();
           maxCommonTailLength = CommonTailLen;

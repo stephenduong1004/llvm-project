@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CodeGen/TailDuplicator.h"
+#include "BranchFolding.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -619,6 +620,14 @@ bool TailDuplicator::shouldTailDuplicate(bool IsSimple,
   // Therefore we do not restrict the computed gotos.
   if (HasComputedGoto && !PreRegAlloc)
     MaxDuplicateCount = std::max(MaxDuplicateCount, 10u);
+
+  // A block without successors that does not return ends in a noreturn call
+  // and is cold. Cap duplication below tail-merge-noreturn-size so neither
+  // TailDuplication nor MachineBlockPlacement undoes BranchFolding's merges.
+  unsigned NoReturnTailMergeSize = BranchFolder::getNoReturnTailMergeSize();
+  if (!PreRegAlloc && NoReturnTailMergeSize && TailBB.succ_empty() &&
+      !TailBB.empty() && !TailBB.back().isReturn() && !HasIndirectbr)
+    MaxDuplicateCount = std::min(MaxDuplicateCount, NoReturnTailMergeSize - 1);
 
   // Check the instructions in the block to determine whether tail-duplication
   // is invalid or unlikely to be profitable.
